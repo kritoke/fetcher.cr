@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.25] - 2026-12-11
+
+### Added
+
+- **Total request deadline** (`TimeoutConfig#total`, default 60s): bounds a whole request, including redirect hops and reading the body. A server that trickles bytes never trips the per-read timeout, but now trips `total` (raised as `TimeoutError`). The deadline is checked between body reads, so the overshoot is at most one read timeout.
+- **Response body cap** (`ContentConfig#max_body_size`, default 10 MiB): the body is streamed and reading stops once the cap is exceeded, raising `ResponseTooLargeError` instead of buffering the whole response.
+
 ## [0.9.24] - 2026-11-19
 
 ### Fixed

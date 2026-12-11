@@ -1,7 +1,13 @@
 module Fetcher
+  # `connect`/`read` bound each socket operation. `total` bounds the whole
+  # request (all redirect hops plus reading the body): a server that keeps
+  # trickling bytes never trips the per-read timeout, but does trip `total`.
+  # The deadline is checked between body reads, so the worst-case overshoot
+  # is one `read` timeout.
   record TimeoutConfig,
     connect : Time::Span = Config::DEFAULT_CONNECT_TIMEOUT,
-    read : Time::Span = Config::DEFAULT_READ_TIMEOUT
+    read : Time::Span = Config::DEFAULT_READ_TIMEOUT,
+    total : Time::Span = Config::DEFAULT_TOTAL_TIMEOUT
 
   record RetryConfig,
     max_retries : Int32 = Config::DEFAULT_MAX_RETRIES,
@@ -37,8 +43,12 @@ module Fetcher
   # Content extraction configuration
   # strip_entry_content: if true, entry HTML content is not extracted/parsed.
   #   Saves memory when only metadata (title, url, published_at) is needed.
+  # `max_body_size` caps the bytes read from any single response body
+  # (after decompression). Larger bodies raise `ResponseTooLargeError`
+  # without being buffered in full.
   record ContentConfig,
-    strip_entry_content : Bool = false
+    strip_entry_content : Bool = false,
+    max_body_size : Int64 = Config::MAX_FEED_SIZE.to_i64
 
   # Redirect security configuration
   # allow_external: if false (default), redirects to external domains are blocked

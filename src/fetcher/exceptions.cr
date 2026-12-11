@@ -23,6 +23,7 @@ module Fetcher
   define_fetch_error InvalidURLError
   define_fetch_error InvalidFormatError
   define_fetch_error SSLError
+  define_fetch_error ResponseTooLargeError
 
   class HTTPError < FetchError
     getter status_code : Int32?

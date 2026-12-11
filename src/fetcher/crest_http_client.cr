@@ -89,15 +89,16 @@ module Fetcher
       domain = @validator.extract_domain(url)
       acquire_semaphore
       begin
+        deadline = Time.instant + @config.timeout.total
         check_circuit_breaker(domain)
         RateLimiterRegistry.get(domain, @config).acquire
         crest_headers = HeaderBuilder.build_for_crest(headers)
 
         verify_dns_rebinding(url)
 
-        response = execute_crest(method, url, crest_headers)
+        response = execute_crest(method, url, crest_headers, deadline)
 
-        final_response = handle_redirects(response, url, crest_headers, domain, method)
+        final_response = handle_redirects(response, url, crest_headers, domain, method, deadline)
 
         # NOTE: response-size check was removed from this layer (see fetcherc-9el.6).
         # CrestHttpClient is now feed-agnostic; feed-parsing drivers own size limits.
@@ -118,7 +119,7 @@ module Fetcher
       end
     end
 
-    private def handle_redirects(response : Crest::Response, original_url : String, headers : Hash(String, String), domain : String, method : Symbol, remaining_redirects : Int32? = nil) : ::HTTP::Client::Response
+    private def handle_redirects(response : Crest::Response, original_url : String, headers : Hash(String, String), domain : String, method : Symbol, deadline : Time::Instant, remaining_redirects : Int32? = nil) : ::HTTP::Client::Response
       return convert_response(response) unless @policy.follow?(response)
 
       redirect_url = @policy.extract_url(response)
@@ -131,23 +132,29 @@ module Fetcher
       return convert_response(response) if (remaining_redirects || @config.max_redirects) <= 1
 
       verify_dns_rebinding(resolved_url)
-      perform_follow_redirect(method, resolved_url, headers, target_domain, remaining_redirects)
+      perform_follow_redirect(method, resolved_url, headers, target_domain, deadline, remaining_redirects)
     end
 
-    private def perform_follow_redirect(method : Symbol, url : String, headers : Hash(String, String), domain : String, remaining : Int32?) : ::HTTP::Client::Response
-      crest_response = execute_crest(method, url, headers)
+    private def perform_follow_redirect(method : Symbol, url : String, headers : Hash(String, String), domain : String, deadline : Time::Instant, remaining : Int32?) : ::HTTP::Client::Response
+      crest_response = execute_crest(method, url, headers, deadline)
       # Record the successful HTTP exchange with the target as soon as it
       # returns. This is the natural place: the response was just received
       # from this domain, regardless of whether the chain continues.
       record_success(domain)
-      handle_redirects(crest_response, url, headers, domain, method, remaining.try(&.- 1))
+      handle_redirects(crest_response, url, headers, domain, method, deadline, remaining.try(&.- 1))
     end
 
     # Single source of truth for the underlying Crest::Request.execute call.
     # Both perform_request and perform_follow_redirect funnel through here so
     # request-shape changes (timeouts, TLS, headers, etc.) only need to be made
     # in one place.
-    private def execute_crest(method : Symbol, url : String, headers : Hash(String, String)) : Crest::Response
+    #
+    # The body is streamed and read through `read_bounded_body`, which
+    # enforces `content.max_body_size` and the request-wide `deadline`, then
+    # wrapped in a buffered response so callers see a normal Crest::Response.
+    private def execute_crest(method : Symbol, url : String, headers : Hash(String, String), deadline : Time::Instant) : Crest::Response
+      raise IO::TimeoutError.new("Total request time exceeded #{@config.timeout.total}") if Time.instant >= deadline
+      result : Crest::Response? = nil
       Crest::Request.execute(
         method,
         url,
@@ -157,7 +164,40 @@ module Fetcher
         connect_timeout: @config.timeout.connect,
         read_timeout: @config.timeout.read,
         tls: build_tls_context
-      )
+      ) do |streamed|
+        res = streamed.http_client_res
+        body = read_bounded_body(res.body_io?, deadline, url)
+        buffered = ::HTTP::Client::Response.new(res.status, body, res.headers, res.status_message, res.version)
+        result = Crest::Response.new(buffered, streamed.request)
+      end
+      final = result
+      raise FetchError.new("No response received from #{url}") unless final
+      final
+    end
+
+    BODY_READ_CHUNK = 8192
+
+    # Reads at most `content.max_body_size` bytes, checking the request-wide
+    # deadline after every chunk. Each individual read is still bounded by
+    # the socket read timeout, so the total overshoot is at most one read.
+    private def read_bounded_body(io : IO?, deadline : Time::Instant, url : String) : String
+      return "" unless io
+      max = @config.content.max_body_size
+      buffer = Bytes.new(BODY_READ_CHUNK)
+      String.build do |builder|
+        total = 0_i64
+        while (n = io.read(buffer)) > 0
+          total += n
+          if total > max
+            error = Error.too_large(total, max, url)
+            raise ResponseTooLargeError.new(error.message, error)
+          end
+          builder.write(buffer[0, n])
+          if Time.instant >= deadline
+            raise IO::TimeoutError.new("Total request time exceeded #{@config.timeout.total} while reading body")
+          end
+        end
+      end
     end
 
     private def preflight_redirect_target(from_domain : String, to_domain : String) : Nil
@@ -200,6 +240,7 @@ module Fetcher
     private def handle_error(ex : Exception, url : String)
       case ex
       when MissingLocationHeaderError then raise ex
+      when ResponseTooLargeError      then raise ex
       when URI::Error                 then handle_uri_error(ex, url)
       when Socket::Error              then handle_socket_error(ex, url)
       when IO::TimeoutError           then handle_timeout_error(ex, url)
